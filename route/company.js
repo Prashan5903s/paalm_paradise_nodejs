@@ -29,6 +29,7 @@ const amcAPIController = require('../controller/Company/AMCAPIController')
 const inspectionController = require('../controller/Company/InspectionAPIController')
 const inspectionScheduleController = require('../controller/Company/InspectionScheduleAPIController')
 const documentController = require('../controller/Company/DocumentAPIController')
+const MembershipLogController = require("../controller/Company/MembershipLogAPIController")
 
 const createUpload = require('../util/upload')
 const createDocUpload = require('../util/uploadDocFile')
@@ -486,5 +487,11 @@ router.put(
   documentUpload.array('documents', 20),
   documentController.putDocument
 )
+
+//This route is for membership log
+router.get("/membership/log/data", isAuth, MembershipLogController.getMemberData)
+router.post("/menber/payment/post/data", isAuth, MembershipLogController.postMemberPayment)
+
+router.get("/apartment/log/data", isAuth, MembershipLogController.getApartmentAssign)
 
 module.exports = router

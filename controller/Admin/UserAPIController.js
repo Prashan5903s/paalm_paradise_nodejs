@@ -1,3 +1,5 @@
+const mongoose = require("mongoose")
+
 const User = require('../../model/User');
 const Role = require('../../model/Role');
 const RoleUser = require('../../model/RoleUser');
@@ -5,6 +7,10 @@ const userService = require('../../services/userService');
 const bcrypt = require('bcryptjs')
 const Apartment = require('../../model/Apartment')
 // const Maintenance = require('../../model/Maintenance')
+
+const ApartmentAssignLog = require('../../model/ApartmentAssignLog');
+const MembershipLog = require('../../model/MembershipLog');
+
 const {
     encryptDeterministic,
     hashSearchField
@@ -15,47 +21,325 @@ const {
     normalizeEmail,
     normalizePhone
 } = require('../../util/encryption');
+
 const {
     successResponse,
     errorResponse,
     warningResponse
 } = require('../../util/response');
 
-const updateApartmentStatus = async (idArray, userId) => {
-    try {
+const ASSIGN_TYPES = ['alloted', 'registered'];
 
-        // Step 1: Assign selected apartments
-        await Apartment.updateMany({
-            _id: {
-                $in: idArray
-            }
-        }, {
-            $set: {
-                assigned_to: userId,
-                assigned_at: Date.now(),
-                status: true
-            }
-        });
+// counter collection used for unique membership ids
+// NOTE: separate name + collection so it never clashes with the project's existing Counter model
+const MembershipCounter = mongoose.models.MembershipCounter || mongoose.model(
+    'MembershipCounter',
+    new mongoose.Schema({
+        _id: String,
+        seq: {
+            type: Number,
+            default: 0
+        }
+    }),
+    'membership_counters'
+);
 
-        
-        // Step 2: Unassign apartments previously assigned to user but not in the new selection
-        await Apartment.updateMany({
-            assigned_to: userId,
-            _id: {
-                $nin: idArray
-            }
-        }, {
-            $set: {
-                assigned_to: null,
-                assigned_at: null,
-                status: false
-            }
-        });
+const cleanStr = (v) => (typeof v === 'string' ? v.trim() : v);
 
+// one row -> clean row (assign_type is omitted when invalid so the schema enum never sees null/"")
+const cleanApartmentRow = (r) => {
+    if (!r || typeof r !== 'object') return null;
+    const row = {
+        tower_id: cleanStr(r.tower_id),
+        floor_id: cleanStr(r.floor_id),
+        apartment_id: cleanStr(r.apartment_id),
+    };
+    const type = cleanStr(r.assign_type);
+    if (ASSIGN_TYPES.includes(type)) row.assign_type = type;
+    return row;
+};
 
-    } catch (error) {
-        console.error("Error updating apartments:", error);
+const normalizeApartmentData = (raw, body) => {
+    const indexed = parseIndexedRowsFromBody(body, "apartment_data", [
+        "tower_id", "floor_id", "apartment_id", "assign_type"
+    ]);
+    if (indexed.length) return indexed.map(cleanApartmentRow).filter(Boolean);
+
+    if (Array.isArray(raw)) return raw.map(cleanApartmentRow).filter(Boolean);
+
+    if (raw && typeof raw === "object") {
+        const row = cleanApartmentRow(raw);
+        return row ? [row] : [];
     }
+
+    if (typeof raw === "string") {
+        if (raw.trim() === "[object Object]") return [];
+        const parsed = safeJSONParse(raw);
+        if (Array.isArray(parsed) || (parsed && typeof parsed === "object")) {
+            return normalizeApartmentData(parsed, {});
+        }
+        if (raw.includes("|")) {
+            // "tower|floor|apt|type,tower|floor|apt|type"
+            return raw.split(",").map(s => {
+                const [tower, floor, apt, type] = s.split("|");
+                return cleanApartmentRow({
+                    tower_id: tower,
+                    floor_id: floor,
+                    apartment_id: apt,
+                    assign_type: type
+                });
+            }).filter(r => r.tower_id || r.floor_id || r.apartment_id);
+        }
+    }
+    return [];
+};
+
+// empty strings -> null for ids, drop fully empty rows, keep assign_type
+const normalizeApartmentRowsShape = (rows) => {
+    if (!Array.isArray(rows)) return [];
+    return rows.map(r => {
+        const row = {
+            tower_id: (typeof r.tower_id === "string" && r.tower_id !== "") ? r.tower_id : null,
+            floor_id: (typeof r.floor_id === "string" && r.floor_id !== "") ? r.floor_id : null,
+            apartment_id: (typeof r.apartment_id === "string" && r.apartment_id !== "") ? r.apartment_id : null,
+        };
+        if (ASSIGN_TYPES.includes(r.assign_type)) row.assign_type = r.assign_type;
+        return row;
+    }).filter(r => r.tower_id || r.floor_id || r.apartment_id);
+};
+
+// returns an error message or null
+const validateApartmentRows = async (rows, userId = null) => {
+    const seen = new Set();
+    for (const r of rows) {
+        if (!r.apartment_id) return 'Please select an apartment in every row.';
+        if (!r.assign_type) return 'Please select an assign type (alloted / registered) for every apartment.';
+        if (!mongoose.Types.ObjectId.isValid(r.apartment_id)) return 'Invalid apartment selected.';
+        if (seen.has(String(r.apartment_id))) return 'The same apartment is selected more than once.';
+        seen.add(String(r.apartment_id));
+    }
+    // RULE: once an apartment is "registered" it can never go back to "alloted".
+    // To change it the apartment must be removed and saved first (which deletes both logs),
+    // and then it can be added again as a new assignment.
+    if (userId && rows.length) {
+        const ids = rows.map(r => r.apartment_id);
+
+        // the latest assign log of each apartment is its current state (logs are history now)
+        const history = await ApartmentAssignLog.find({
+            user_id: userId,
+            apartment_id: {
+                $in: ids
+            }
+        }).sort({
+            created_at: -1,
+            _id: -1
+        }).select('apartment_id assign_type').lean();
+
+        const latestByApt = new Map();
+        history.forEach(l => {
+            const k = String(l.apartment_id);
+            if (!latestByApt.has(k)) latestByApt.set(k, l);
+        });
+        const registeredLogs = [...latestByApt.values()].filter(l => l.assign_type === 'registered');
+
+        const memberships = await MembershipLog.find({
+            user_id: userId,
+            apartment_id: {
+                $in: ids
+            }
+        }).select('apartment_id').lean();
+
+        const lockedSet = new Set([...registeredLogs, ...memberships].map(x => String(x.apartment_id)));
+
+        // rows saved earlier on the user document only (before the logs existed)
+        const savedUser = await User.findById(userId).select('apartment_data').lean();
+        (savedUser?.apartment_data || []).forEach(r => {
+            if (r.assign_type === 'registered' && r.apartment_id) lockedSet.add(String(r.apartment_id));
+        });
+
+        const bad = rows.find(r => lockedSet.has(String(r.apartment_id)) && r.assign_type !== 'registered');
+        if (bad) {
+            const apt = await Apartment.findById(bad.apartment_id).select('apartment_no').lean();
+            return `Apartment ${apt?.apartment_no ?? ''} is already registered and cannot be changed back to alloted. Remove it, save, and then add it again.`;
+        }
+    }
+
+    if (rows.length) {
+        const taken = await Apartment.findOne({
+            _id: {
+                $in: rows.map(r => r.apartment_id)
+            },
+            assigned_to: userId ? {
+                $nin: [null, userId]
+            } : {
+                $ne: null
+            }
+        }).select('apartment_no');
+        if (taken) return `Apartment ${taken.apartment_no} is already assigned to another user.`;
+    }
+    return null;
+};
+
+const updateApartmentStatus = async (idArray, userId) => {
+    // assign selected apartments
+    await Apartment.updateMany({
+        _id: {
+            $in: idArray
+        }
+    }, {
+        $set: {
+            assigned_to: userId,
+            assigned_at: Date.now(),
+            status: true
+        }
+    });
+    // free apartments this user had before but no longer has
+    await Apartment.updateMany({
+        assigned_to: userId,
+        _id: {
+            $nin: idArray
+        }
+    }, {
+        $set: {
+            assigned_to: null,
+            assigned_at: null,
+            status: false
+        }
+    });
+};
+
+// atomic, unique membership id (counter seeded from existing max)
+const getNextMembershipId = async () => {
+    const last = await MembershipLog.findOne().sort({
+        membership_id: -1
+    }).select('membership_id').lean();
+
+    await MembershipCounter.updateOne({
+        _id: 'membership_id'
+    }, {
+        $max: {
+            seq: last?.membership_id || 0
+        }
+    }, {
+        upsert: true
+    });
+
+    const counter = await MembershipCounter.findOneAndUpdate({
+        _id: 'membership_id'
+    }, {
+        $inc: {
+            seq: 1
+        }
+    }, {
+        new: true
+    });
+
+    return counter.seq;
+};
+
+const createMembershipLog = async (data) => {
+    for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+            return await MembershipLog.create({
+                ...data,
+                membership_id: await getNextMembershipId()
+            });
+        } catch (err) {
+            if (err.code !== 11000 || attempt === 2) throw err; // retry only on duplicate key
+        }
+    }
+};
+
+/**
+ * Keeps ApartmentAssignLog (history), MembershipLog (current memberships) and Apartment in step
+ * with the submitted rows. Assign logs are NEVER updated or deleted; the newest log of a
+ * user + apartment is its current state.
+ *
+ * - apartment added                 -> NEW assign log (alloted | registered)
+ * - alloted -> registered           -> NEW "registered" assign log (the old "alloted" log stays) + membership log
+ * - apartment removed               -> NEW assign log with assign_type "resold"; membership log deleted
+ * - added again after being resold  -> NEW assign log
+ */
+const syncApartmentAssignments = async (userId, rows, actorId) => {
+    console.log('[apartment sync]', String(userId), JSON.stringify(rows));
+
+    const wanted = rows.filter(r => r.apartment_id);
+    const wantedIds = wanted.map(r => String(r.apartment_id));
+
+    // current state = newest log per apartment
+    const history = await ApartmentAssignLog.find({
+        user_id: userId
+    }).sort({
+        created_at: -1,
+        _id: -1
+    }).lean();
+
+    const latestByApt = new Map();
+    history.forEach(l => {
+        const k = String(l.apartment_id);
+        if (!latestByApt.has(k)) latestByApt.set(k, l);
+    });
+
+    // 1. removed apartments -> new "resold" log (once), membership ends
+    for (const [aptId, latest] of latestByApt) {
+        if (wantedIds.includes(aptId) || latest.assign_type === 'resold') continue;
+
+        await ApartmentAssignLog.create({
+            user_id: userId,
+            apartment_id: latest.apartment_id,
+            tower_id: latest.tower_id,
+            floor_id: latest.floor_id,
+            assign_type: 'resold',
+            assigned_at: new Date(),
+            created_by: actorId
+        });
+    }
+    await MembershipLog.deleteMany({
+        user_id: userId,
+        apartment_id: {
+            $nin: wantedIds
+        }
+    });
+
+    // 2. added / upgraded apartments -> always a NEW log
+    for (const row of wanted) {
+        const latest = latestByApt.get(String(row.apartment_id));
+        const isActive = !!latest && latest.assign_type !== 'resold';
+
+        const sameType = isActive && latest.assign_type === row.assign_type;
+        const downgrade = isActive && latest.assign_type === 'registered' && row.assign_type === 'alloted'; // blocked by validation
+
+        if (!sameType && !downgrade) {
+            await ApartmentAssignLog.create({
+                user_id: userId,
+                apartment_id: row.apartment_id,
+                tower_id: row.tower_id,
+                floor_id: row.floor_id,
+                assign_type: row.assign_type,
+                assigned_at: new Date(),
+                created_by: actorId
+            });
+        }
+
+        if (row.assign_type === 'registered') {
+            const key = {
+                user_id: userId,
+                apartment_id: row.apartment_id
+            };
+            const membership = await MembershipLog.findOne(key);
+            if (!membership) {
+                await createMembershipLog({
+                    ...key,
+                    tower_id: row.tower_id,
+                    floor_id: row.floor_id,
+                    created_by: actorId
+                });
+            }
+        }
+    }
+
+    // 3. apartment collection (assigned_to / status)
+    await updateApartmentStatus(wantedIds, userId);
 };
 
 const normalizeCameras = (raw, body) => {
@@ -85,60 +369,6 @@ const normalizeCameras = (raw, body) => {
     return [];
 };
 
-const normalizeApartmentData = (raw, body) => {
-    // prefer indexed multipart fields: apartment_data[0][tower_id] etc
-    const indexed = parseIndexedRowsFromBody(body, "apartment_data", ["tower_id", "floor_id", "apartment_id"]);
-    if (indexed.length) return indexed.map(row => ({
-        tower_id: typeof row.tower_id === "string" ? row.tower_id.trim() : row.tower_id,
-        floor_id: typeof row.floor_id === "string" ? row.floor_id.trim() : row.floor_id,
-        apartment_id: typeof row.apartment_id === "string" ? row.apartment_id.trim() : row.apartment_id
-    }));
-
-    // if already an array
-    if (Array.isArray(raw)) {
-        return raw.map(r => {
-            if (!r || typeof r !== "object") return null;
-            return {
-                tower_id: typeof r.tower_id === "string" ? r.tower_id.trim() : r.tower_id,
-                floor_id: typeof r.floor_id === "string" ? r.floor_id.trim() : r.floor_id,
-                apartment_id: typeof r.apartment_id === "string" ? r.apartment_id.trim() : r.apartment_id
-            };
-        }).filter(Boolean);
-    }
-
-    // if plain object
-    if (raw && typeof raw === "object") {
-        return [{
-            tower_id: typeof raw.tower_id === "string" ? raw.tower_id.trim() : raw.tower_id,
-            floor_id: typeof raw.floor_id === "string" ? raw.floor_id.trim() : raw.floor_id,
-            apartment_id: typeof raw.apartment_id === "string" ? raw.apartment_id.trim() : raw.apartment_id
-        }];
-    }
-
-    // string cases
-    if (typeof raw === "string") {
-        if (raw.trim() === "[object Object]") return [];
-        const parsed = safeJSONParse(raw);
-        if (Array.isArray(parsed)) return normalizeApartmentData(parsed, {}); // recursive handle
-        if (parsed && typeof parsed === "object") return normalizeApartmentData(parsed, {});
-        // maybe CSV-ish "tower|floor|apt,tower|floor|apt"
-        if (raw.includes("|")) {
-            const arr = raw.split(",").map(s => {
-                const [tower, floor, apt] = s.split("|");
-                return {
-                    tower_id: (tower || "").trim(),
-                    floor_id: (floor || "").trim(),
-                    apartment_id: (apt || "").trim()
-                };
-            }).filter(r => r.tower_id || r.floor_id || r.apartment_id);
-            return arr;
-        }
-        return [];
-    }
-
-    return [];
-};
-
 const pick = (obj, fields) => Object.fromEntries(fields.map(key => [key, obj[key]]));
 
 exports.getCompanyIndexAPI = async (req, res, next) => {
@@ -161,7 +391,7 @@ exports.getCompanyIndexAPI = async (req, res, next) => {
     });
 }
 
-// --- helpers (place once at top of file) ---
+// --- helpers ---
 const sanitizeObjectIds = (data, objectIdFields) => {
     // If data[field] is "", undefined or null -> set to null
     // If data[field] is an array of objects -> sanitize each object's fields too (common for apartment_data)
@@ -228,17 +458,7 @@ const parseIndexedRowsFromBody = (body, baseName, fields) => {
         .filter(v => v && Object.keys(v).length);
 };
 
-// sanitize a row array shape to ensure strings trimmed and empty -> null as appropriate
-const normalizeApartmentRowsShape = (rows) => {
-    if (!Array.isArray(rows)) return [];
-    return rows.map(r => ({
-        tower_id: (typeof r.tower_id === "string" && r.tower_id.trim() !== "") ? r.tower_id.trim() : null,
-        floor_id: (typeof r.floor_id === "string" && r.floor_id.trim() !== "") ? r.floor_id.trim() : null,
-        apartment_id: (typeof r.apartment_id === "string" && r.apartment_id.trim() !== "") ? r.apartment_id.trim() : null,
-    })).filter(r => r.tower_id || r.floor_id || r.apartment_id);
-};
-
-// --- createUserAPI (replace your old function) ---
+// --- createUserAPI ---
 exports.createUserAPI = async (req, res, next) => {
     try {
         const userId = req.userId;
@@ -254,8 +474,6 @@ exports.createUserAPI = async (req, res, next) => {
             'user_code'
         ];
 
-        // ---------- helpers used above are available here ----------
-
         const toBool = v => {
             if (typeof v === 'boolean') return v;
             if (typeof v === 'string') return v.toLowerCase() === 'true';
@@ -269,9 +487,7 @@ exports.createUserAPI = async (req, res, next) => {
                 $ne: "4"
             }
         });
-        if (userExists) {
-            return errorResponse(res, 'This email already been taken!', {}, 400);
-        }
+        if (userExists) return errorResponse(res, 'This email already been taken!', {}, 400);
 
         const phoneExists = await User.findOne({
             phone_hash: hash(normalizePhone(req.body.phone)),
@@ -280,22 +496,15 @@ exports.createUserAPI = async (req, res, next) => {
                 $ne: "4"
             }
         });
-        if (phoneExists) {
-            return errorResponse(res, 'This phone already been taken!', {}, 400);
-        }
+        if (phoneExists) return errorResponse(res, 'This phone already been taken!', {}, 400);
 
-        // pick only allowed fields
         const userData = pick(req.body, allowedFields);
-
-        // Normalize booleans
         userData.status = toBool(userData.status);
 
-        // Ensure sip_extension exists (avoid Mongoose required error). Set safe default if absent.
-        if (!("sip_extension" in userData) || userData.sip_extension === undefined || userData.sip_extension === null) {
-            userData.sip_extension = ""; // adjust if your schema expects null or empty string
+        if (!("sip_extension" in userData) || userData.sip_extension == null) {
+            userData.sip_extension = "";
         }
 
-        // Normalize cameras
         userData.cameras = normalizeCameras(req.body.cameras, req.body)
             .map(c => ({
                 title: typeof c?.title === 'string' ? c.title.trim() : '',
@@ -303,28 +512,23 @@ exports.createUserAPI = async (req, res, next) => {
             }))
             .filter(c => c.title || c.ip);
 
-        const apartmentIds = (req.body.apartment_data || [])
-            .map(item => item.apartment_id)
-            .filter(Boolean); // removes undefined/null/empty
+        // apartment rows (includes assign_type)
+        userData.apartment_data = normalizeApartmentRowsShape(
+            normalizeApartmentData(req.body.apartment_data, req.body)
+        );
 
-        // Normalize apartment_data robustly
-        userData.apartment_data = normalizeApartmentData(req.body.apartment_data, req.body);
-        userData.apartment_data = normalizeApartmentRowsShape(userData.apartment_data);
+        const apartmentError = await validateApartmentRows(userData.apartment_data);
+        if (apartmentError) return errorResponse(res, apartmentError, {}, 400);
 
-        // Sanitize ObjectId-like fields (including possibly nested arrays)
         sanitizeObjectIds(userData, [
             "floor_id", "apartment_id", "designation_id",
             "department_id", "tower_id", "participation_type_id",
             "country_id", "state_id", "city_id"
         ]);
 
-        // Password required on create
-        if (!req.body.password) {
-            return errorResponse(res, 'Password is required', {}, 400);
-        }
+        if (!req.body.password) return errorResponse(res, 'Password is required', {}, 400);
         const hashedPassword = await bcrypt.hash(req.body.password, 12);
 
-        // Employee codes
         let processedCodes = [];
         if (req.body.user_code != undefined) {
             const result = await processEmployeeCodesForUser({
@@ -332,14 +536,11 @@ exports.createUserAPI = async (req, res, next) => {
                 userId: null,
                 existingUser: null
             });
-            if (!result.success) {
-                return errorResponse(res, result.message, {}, 400);
-            }
+            if (!result.success) return errorResponse(res, result.message, {}, 400);
             processedCodes = result.codes;
         }
 
-        // Build model payload
-        const userPayload = {
+        const user = new User({
             ...userData,
             photo: imageUrl,
             password: hashedPassword,
@@ -348,19 +549,16 @@ exports.createUserAPI = async (req, res, next) => {
             parent_company_id: userId,
             created_by: userId,
             codes: processedCodes
-        };
-
-        // Save
-        const user = new User(userPayload);
+        });
         await user.save();
 
-        updateApartmentStatus(apartmentIds, user._id)
+        // assign logs + membership logs + apartment status
+        await syncApartmentAssignments(user._id, userData.apartment_data, userId);
 
-        // Roles: accept string or array
         const roles = Array.isArray(req.body.roles) ?
             req.body.roles :
             typeof req.body.roles === 'string' && req.body.roles.trim().length ?
-                req.body.roles.split(',').map(r => r.trim()) : [];
+            req.body.roles.split(',').map(r => r.trim()) : [];
 
         if (roles.length) {
             const roleDocs = await Role.find({
@@ -369,12 +567,11 @@ exports.createUserAPI = async (req, res, next) => {
                 }
             });
             if (roleDocs.length) {
-                const roleUserInserts = roleDocs.map(role => ({
+                await RoleUser.insertMany(roleDocs.map(role => ({
                     user_id: user._id,
                     role_id: role._id,
                     assigned_by: userId
-                }));
-                await RoleUser.insertMany(roleUserInserts);
+                })));
             }
         }
 
@@ -474,14 +671,14 @@ const processEmployeeCodesForUser = async ({
     };
 };
 
-// --- updateUserAPI (replace your old function) ---
+// --- updateUserAPI ---
 exports.updateUserAPI = async (req, res, next) => {
     try {
         const userId = req.params.id;
         const currentUser = req.userId;
 
         const existingUser = await User.findById(userId);
-        if (!existingUser) return errorResponse(res, "User not found", 404);
+        if (!existingUser) return errorResponse(res, "User not found", {}, 404);
 
         const existingUserEmail = await User.findOne({
             email_hash: hash(normalizeEmail(req.body.email)),
@@ -514,18 +711,10 @@ exports.updateUserAPI = async (req, res, next) => {
 
         const updateData = pick(req.body, allowedFields);
 
-        const apartmentIds = (req.body.apartment_data || [])
-            .map(item => item.apartment_id)
-            .filter(Boolean); // removes undefined/null/empty
-
-        updateApartmentStatus(apartmentIds, userId)
-
-        // Ensure sip_extension present so Mongoose required doesn't fail (adjust to your schema expectations)
-        if (!("sip_extension" in updateData) || updateData.sip_extension === undefined || updateData.sip_extension === null) {
-            updateData.sip_extension = ""; // or null depending on schema; choose consistent type
+        if (!("sip_extension" in updateData) || updateData.sip_extension == null) {
+            updateData.sip_extension = "";
         }
 
-        // Normalize cameras if provided
         if ("cameras" in req.body || Object.keys(req.body).some(k => k.startsWith("cameras["))) {
             updateData.cameras = normalizeCameras(req.body.cameras, req.body)
                 .map(c => ({
@@ -535,25 +724,25 @@ exports.updateUserAPI = async (req, res, next) => {
                 .filter(c => c.title || c.ip);
         }
 
-        // Normalize apartment_data if provided
-        if ("apartment_data" in req.body || Object.keys(req.body).some(k => k.startsWith("apartment_data["))) {
-            updateData.apartment_data = normalizeApartmentData(req.body.apartment_data, req.body);
-            updateData.apartment_data = normalizeApartmentRowsShape(updateData.apartment_data);
-        }
+        // ALWAYS normalise + sync apartments on edit.
+        // When every row is removed the form sends no apartment_data key, which means "no apartments".
+        updateData.apartment_data = normalizeApartmentRowsShape(
+            normalizeApartmentData(req.body.apartment_data, req.body)
+        );
 
-        // Sanitize ObjectId-like fields (array-aware)
+        const apartmentError = await validateApartmentRows(updateData.apartment_data, userId);
+        if (apartmentError) return errorResponse(res, apartmentError, {}, 400);
+
         sanitizeObjectIds(updateData, [
             "floor_id", "apartment_id", "designation_id",
             "department_id", "tower_id", "participation_type_id",
             "country_id", "state_id", "city_id"
         ]);
 
-        // Password update
         if (req.body.password) {
             updateData.password = await bcrypt.hash(req.body.password, 12);
         }
 
-        // Handle employee codes
         if (req.body.user_code !== undefined) {
             const result = await processEmployeeCodesForUser({
                 rawCodes: req.body.user_code,
@@ -563,25 +752,22 @@ exports.updateUserAPI = async (req, res, next) => {
             if (result.success) updateData.codes = result.codes;
         }
 
-        // Optional photo
         if (imageUrl) updateData.photo = imageUrl;
 
-        // Roles
         const roles = Array.isArray(req.body.roles) ?
             req.body.roles :
             typeof req.body.roles === "string" && req.body.roles.trim().length ?
-                req.body.roles.split(",").map(r => r.trim()) : [];
+            req.body.roles.split(",").map(r => r.trim()) : [];
 
         await RoleUser.deleteMany({
             user_id: userId
         });
         if (roles.length > 0) {
-            const roleUserDocs = roles.map(roleId => ({
+            await RoleUser.insertMany(roles.map(roleId => ({
                 user_id: userId,
                 role_id: roleId,
                 assigned_by: currentUser
-            }));
-            await RoleUser.insertMany(roleUserDocs);
+            })));
         }
 
         updateData.updated_by = currentUser;
@@ -590,8 +776,10 @@ exports.updateUserAPI = async (req, res, next) => {
             new: true,
             runValidators: true
         });
+        if (!updatedUser) return errorResponse(res, "User not found", {}, 400);
 
-        if (!updatedUser) return errorResponse(res, "User not found", 400);
+        // sync only after the user document saved successfully
+        await syncApartmentAssignments(updatedUser._id, updateData.apartment_data, currentUser);
 
         return successResponse(res, `${updatedUser.first_name} account changes saved!`, updatedUser);
     } catch (error) {
@@ -615,7 +803,7 @@ exports.attachNewUserCodeAPI = async (req, res, next) => {
             });
 
             if (!result.success) {
-                return errorResponse(res, result.message, 400);
+                return errorResponse(res, result.message, {}, 400);
             } else {
                 updateData.codes = result.codes;
             }
@@ -628,7 +816,7 @@ exports.attachNewUserCodeAPI = async (req, res, next) => {
         });
 
         if (!updatedUser) {
-            return errorResponse(res, "User not found", 400);
+            return errorResponse(res, "User not found", {}, 400);
         }
 
         return successResponse(res, "New Employee ID added as Active status.", {
@@ -648,12 +836,12 @@ exports.markActiveUserCodeAPI = async (req, res, next) => {
 
         const existingUser = await User.findById(userId);
         if (!existingUser || !Array.isArray(existingUser.codes)) {
-            return errorResponse(res, `User or codes not found`, 400);
+            return errorResponse(res, `User or codes not found`, {}, 400);
         }
 
         const currentCode = existingUser.codes[index];
         if (!currentCode) {
-            return errorResponse(res, `Code at index ${index} not found`, 400);
+            return errorResponse(res, `Code at index ${index} not found`, {}, 400);
         }
 
         // Flip 'type' to 'active'
@@ -678,7 +866,7 @@ exports.updateStatusAPI = async (req, res, next) => {
     try {
         const user = await User.findById(req.params.id);
         if (!user) {
-            return errorResponse(res, `User not found`, 400);
+            return errorResponse(res, `User not found`, {}, 400);
         }
 
         user.status = req.body.status;
@@ -721,17 +909,70 @@ exports.editAPI = async (req, res, next) => {
             },
             created_by: userId
         }).populate({
-            path: 'roles',
-            // populate: {
-            //   path: 'role_id', // Assuming RoleUser has `role_id`
-            //   model: 'roles'
-            // }
+            path: 'roles'
         });
 
         if (!user) {
-            return errorResponse(res, 'User not found!', 400);
+            return errorResponse(res, 'User not found!', {}, 400);
         }
-        return successResponse(res, "User loaded", user);
+
+        const result = user.toJSON();
+
+        // Use the assign log as a fallback / source for assign_type so the edit form always has rows
+        const logs = await ApartmentAssignLog.find({
+            user_id: user._id
+        }).sort({
+            created_at: -1,
+            _id: -1
+        }).lean();
+
+        // newest log per apartment = current state; "resold" apartments are no longer the user's
+        const latestLogByApt = new Map();
+        logs.forEach(l => {
+            const k = String(l.apartment_id);
+            if (!latestLogByApt.has(k)) latestLogByApt.set(k, l);
+        });
+        const currentLogs = [...latestLogByApt.values()].filter(l => l.assign_type !== 'resold');
+        const typeByApartment = new Map(currentLogs.map(l => [String(l.apartment_id), l.assign_type]));
+
+        const idStr = (v) => (v ? String(v) : '');
+
+        const rows = (Array.isArray(result.apartment_data) && result.apartment_data.length) ?
+            result.apartment_data.map(r => ({
+                tower_id: idStr(r.tower_id),
+                floor_id: idStr(r.floor_id),
+                apartment_id: idStr(r.apartment_id),
+                assign_type: r.assign_type || typeByApartment.get(String(r.apartment_id)) || ''
+            })) :
+            currentLogs.map(l => ({
+                tower_id: idStr(l.tower_id),
+                floor_id: idStr(l.floor_id),
+                apartment_id: idStr(l.apartment_id),
+                assign_type: l.assign_type
+            }));
+
+        // The Apartment document is the source of truth for its tower / floor / number.
+        // This repairs rows whose saved tower/floor don't match the apartment.
+        const aptIds = rows.map(r => r.apartment_id).filter(id => id && mongoose.Types.ObjectId.isValid(id));
+        const apts = aptIds.length ?
+            await Apartment.find({
+                _id: {
+                    $in: aptIds
+                }
+            }).select('apartment_no tower_id floor_id').lean() : [];
+        const aptMap = new Map(apts.map(a => [String(a._id), a]));
+
+        result.apartment_data = rows.map(r => {
+            const apt = aptMap.get(r.apartment_id);
+            return {
+                ...r,
+                tower_id: apt ? idStr(apt.tower_id) : r.tower_id,
+                floor_id: apt ? idStr(apt.floor_id) : r.floor_id,
+                apartment_no: apt?.apartment_no ?? ''
+            };
+        });
+
+        return successResponse(res, "User loaded", result);
     } catch (error) {
         console.error("Error occurred:", error);
         return errorResponse(res, error, 500);
@@ -757,7 +998,7 @@ exports.updatePasswordAPI = async (req, res, next) => {
         });
 
         if (!updatedUser) {
-            return errorResponse(res, "User not found", 400);
+            return errorResponse(res, "User not found", {}, 400);
         }
 
         return successResponse(res, "Password updated successfully!", updatedUser._id);
@@ -768,7 +1009,6 @@ exports.updatePasswordAPI = async (req, res, next) => {
 
 exports.deleteAPI = async (req, res, next) => {
     try {
-
         const user_id = req.params.id;
 
         const user = await User.findOne({
@@ -777,18 +1017,20 @@ exports.deleteAPI = async (req, res, next) => {
                 $ne: "4"
             }
         });
+        if (!user) return warningResponse(res, "User not found.", {}, 404);
 
-        await Apartment.findOneAndUpdate({
+        await Apartment.updateMany({
             assigned_to: user_id
         }, {
-            status: false,
-            assigned_at: null,
-            assigned_to: null
-        })
+            $set: {
+                status: false,
+                assigned_at: null,
+                assigned_to: null
+            }
+        });
+        // log every active apartment as "resold", end memberships (history is kept)
+        await syncApartmentAssignments(user._id, [], req.userId);
 
-        if (!user) {
-            return warningResponse(res, "User not found.", {}, 404);
-        }
         await user.deleteOne();
         return successResponse(res, "User deleted successfully!", {}, 200);
     } catch (err) {
@@ -820,7 +1062,7 @@ exports.importAPI = async (req, res, next) => {
             roles
         } = req.body;
         if (!Array.isArray(chunk)) {
-            return errorResponse(res, 'Invalid data format', 400);
+            return errorResponse(res, 'Invalid data format', {}, 400);
         }
         const response = await userService.importUsers(res, userId, chunk, roles);
 

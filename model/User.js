@@ -163,6 +163,10 @@ const userSchema = new Schema({
             type: mongoose.Schema.Types.ObjectId,
             ref: "apartments",
             required: false,
+        },
+        assign_type: {
+            type: String,
+            enum: ["alloted", "registered"]
         }
     }, ],
     friend_relative_data: {

@@ -32,7 +32,11 @@ towerSchema.virtual('floors', {
     foreignField: 'tower_id'
 });
 
-towerSchema.set('toObject', { virtuals: true });
-towerSchema.set('toJSON', { virtuals: true });
+towerSchema.set('toObject', {
+    virtuals: true
+});
+towerSchema.set('toJSON', {
+    virtuals: true
+});
 
 module.exports = mongoose.model('towers', towerSchema);
