@@ -12,42 +12,50 @@ const fs = require('fs')
 const cors = require('cors')
 const User = require('./model/User')
 const AppConfig = require('./model/AppConfig')
+const dns = require('dns')
 
 require('dotenv').config()
 
 const app = express()
 
+// Configuration
 const MongoURL = process.env.MONGODB_URL
 const port = process.env.PORT || 4000
+
+// Base URL path
+const BASE_PATH = '/nodeApp'
 
 // Define public directory
 const publicDir = path.join(__dirname, 'public')
 const imageDir = path.join(publicDir, 'company_logo')
+const uploadDir = path.join(publicDir, 'uploads', 'complain')
 
-const dns = require('dns')
+// DNS configuration
+dns.setServers(['1.1.1.1', '8.8.8.8'])
 
-dns.setServers(['0.0.0.0', '1.1.1.1'])
-
-// Ensure /public/company_logo folder exists
+// Ensure required directories exist
 if (!fs.existsSync(imageDir)) {
   fs.mkdirSync(imageDir, {
     recursive: true
   })
 }
 
-const uploadDir = './public/uploads/complain'
-
 if (!fs.existsSync(uploadDir)) {
-  fs.mkdirSync(uploadDir, { recursive: true })
+  fs.mkdirSync(uploadDir, {
+    recursive: true
+  })
 }
 
 // Middleware
 app.use(
   cors({
-    origin: '*', // allow requests from any origin
+    origin: '*',
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
-    credentials: true
+    allowedHeaders: [
+      'Content-Type',
+      'Authorization',
+      'X-Requested-With'
+    ]
   })
 )
 
@@ -56,6 +64,7 @@ app.use(
     limit: '50mb'
   })
 )
+
 app.use(
   express.urlencoded({
     extended: true,
@@ -65,23 +74,27 @@ app.use(
 
 app.use(flash())
 
-// Serve static files (accessible at /public/...)
-app.use('/public', express.static(publicDir))
+// Serve static files
+app.use(
+  `${BASE_PATH}/public`,
+  express.static(publicDir)
+)
 
 // Routes
-app.use('/api/auth', authRoute)
-app.use('/api/admin', adminRoute)
-app.use('/api/company', companyRouter)
-app.use('/api/user', userRouter)
+app.use(`${BASE_PATH}/api/auth`, authRoute)
+app.use(`${BASE_PATH}/api/admin`, adminRoute)
+app.use(`${BASE_PATH}/api/company`, companyRouter)
+app.use(`${BASE_PATH}/api/user`, userRouter)
 
-// Simple test route
-app.get('/ping', (req, res) => {
-  res.send('pong')
+// Health check route
+app.get(`${BASE_PATH}/ping`, (req, res) => {
+  res.status(200).send('pong')
 })
 
 // Error handler
 app.use((error, req, res, next) => {
   console.error('Error:', error)
+
   res.status(error.statusCode || 500).json({
     status: 'Failure',
     statusCode: error.statusCode || 500,
@@ -89,14 +102,23 @@ app.use((error, req, res, next) => {
   })
 })
 
-// Start server (listen regardless of Mongo status)
+// MongoDB connection and server start
+if (!MongoURL) {
+  console.error('MONGODB_URL is missing in .env file')
+  process.exit(1)
+}
+
 mongoose
   .connect(MongoURL)
   .then(() => {
-    app.listen(port, () => {
-      console.log(`Server started on http://localhost:${port}`)
+    console.log('MongoDB connected successfully')
+
+    app.listen(port, '127.0.0.1', () => {
+      console.log(`Server started on http://127.0.0.1:${port}`)
+      console.log(`Base URL: http://127.0.0.1:${port}${BASE_PATH}`)
     })
   })
   .catch(err => {
     console.error('MongoDB connection error:', err)
+    process.exit(1)
   })
